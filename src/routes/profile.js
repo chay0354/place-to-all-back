@@ -500,13 +500,21 @@ profileRouter.get('/downline', async (req, res) => {
 
 /**
  * GET /api/profile/affiliation-dashboard
- * Agent+ only. Returns downline members plus each member's recent transactions
- * and fee flow rows so agents can see where buy fees/commissions were routed.
+ * Agent+ only. Returns downline traffic and a single total of the authenticated
+ * caller's own commission; no other recipient's commission is exposed.
  */
 profileRouter.get('/affiliation-dashboard', async (req, res) => {
   try {
-    const userId = req.headers['x-user-id'];
-    if (!userId) return res.status(401).json({ error: 'Missing X-User-Id' });
+    // A caller-supplied user ID is not authentication. Verify the Supabase session.
+    const token = /^Bearer\s+(\S+)$/i.exec(req.get('authorization') || '')?.[1];
+    if (!token) return res.status(401).json({ error: 'Unauthorized' });
+    const { data: auth, error: authErr } = await supabase.auth.getUser(token);
+    if (authErr || !auth?.user?.id) return res.status(401).json({ error: 'Unauthorized' });
+    const userId = auth.user.id;
+    if (req.headers['x-user-id'] && req.headers['x-user-id'] !== userId) {
+      return res.status(403).json({ error: 'User identity mismatch' });
+    }
+    res.set('Cache-Control', 'private, no-store');
 
     const { data: me, error: meErr } = await supabase
       .from('profiles')
@@ -542,7 +550,7 @@ profileRouter.get('/affiliation-dashboard', async (req, res) => {
 
     const memberIds = members.map((m) => m.id);
     if (memberIds.length === 0) {
-      return res.json({ kind: responseKind, members: [] });
+      return res.json({ kind: responseKind, members: [], feesCollectedByYou: 0 });
     }
 
     const [wallets, { data: txRows, error: txErr }] = await Promise.all([
@@ -580,8 +588,20 @@ profileRouter.get('/affiliation-dashboard', async (req, res) => {
       for (const wallet of extraWallets || []) walletById.set(wallet.id, wallet);
     }
 
+    // Only the caller's own earned commission is returned, as a single aggregate.
+    // Never serialize another recipient's fee amount or fee-flow records.
+    const feesCollectedByYou = relatedTx.reduce((sum, tx) => {
+      if (tx.type !== 'affiliate') return sum;
+      if (walletById.get(tx.to_wallet_id)?.user_id !== userId) return sum;
+      const md = tx.metadata || {};
+      const buyerId = md.buyer_user_id || md.user_id || md.payer_user_id || null;
+      return memberSet.has(buyerId) ? sum + (Number(tx.amount) || 0) : sum;
+    }, 0);
+
+    const movementTypes = new Set(['buy', 'sell', 'transfer']);
+    const trafficTx = relatedTx.filter((tx) => movementTypes.has(tx.type));
     const relatedUserIds = new Set(memberIds);
-    for (const tx of relatedTx) {
+    for (const tx of trafficTx) {
       const fromUser = walletById.get(tx.from_wallet_id)?.user_id || null;
       const toUser = walletById.get(tx.to_wallet_id)?.user_id || null;
       if (fromUser) relatedUserIds.add(fromUser);
@@ -615,7 +635,7 @@ profileRouter.get('/affiliation-dashboard', async (req, res) => {
     }
 
     const outMembers = members.map((m) => {
-      const memberTx = relatedTx
+      const memberTx = trafficTx
         .filter((tx) => {
           const fromUser = walletById.get(tx.from_wallet_id)?.user_id || null;
           const toUser = walletById.get(tx.to_wallet_id)?.user_id || null;
@@ -655,45 +675,14 @@ profileRouter.get('/affiliation-dashboard', async (req, res) => {
           };
         });
 
-      const feeFlows = relatedTx
-        .filter((tx) => {
-          if (!isFeeType(tx.type)) return false;
-          const md = tx.metadata || {};
-          const buyerId = md.buyer_user_id || md.user_id || md.payer_user_id || null;
-          return buyerId === m.id;
-        })
-        .slice(0, 25)
-        .map((tx) => {
-          const toWallet = walletById.get(tx.to_wallet_id) || null;
-          const receiverId = toWallet?.user_id || null;
-          const receiverProfile = receiverId ? profilesById[receiverId] : null;
-          return {
-            id: tx.id,
-            created_at: tx.created_at,
-            type: tx.type,
-            fee_kind: tx.metadata?.kind || (tx.type === 'fee' ? 'platform' : 'affiliate'),
-            amount: Number(tx.amount) || 0,
-            currency: toWallet?.currency || tx.metadata?.currency || '—',
-            receiver: receiverId
-              ? {
-                  id: receiverId,
-                  email: emailsById[receiverId] || null,
-                  role: receiverProfile?.role || null,
-                  display_name: receiverProfile?.display_name || receiverProfile?.username || null,
-                }
-              : null,
-          };
-        });
-
       return {
         ...m,
         email: emailsById[m.id] || null,
         transactions: memberTx,
-        fee_flows: feeFlows,
       };
     });
 
-    res.json({ kind: responseKind, members: outMembers });
+    res.json({ kind: responseKind, members: outMembers, feesCollectedByYou });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
