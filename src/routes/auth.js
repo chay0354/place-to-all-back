@@ -95,11 +95,22 @@ authRouter.post('/confirm-email', async (req, res) => {
       return res.status(404).json({ error: 'User not found' });
     }
 
+    if (user.user.app_metadata?.admin_provisioned) {
+      return res.status(403).json({ error: 'This account was created by the operator. Sign in or reset your password.' });
+    }
+
     const created = new Date(user.user.created_at).getTime();
     const now = Date.now();
     if (now - created > MAX_AGE_SECONDS * 1000) {
       return res.status(400).json({ error: 'User too old to auto-confirm' });
     }
+
+    // A recently registered account that was explicitly edited by the operator
+    // must not have its role or referral overwritten by a delayed signup callback.
+    const { data: managed, error: managedError } = await supabase
+      .from('admin_agent_changes').select('id').eq('target_id', userId).limit(1);
+    if (managedError) throw managedError;
+    if (managed?.length) return res.status(403).json({ error: 'This account is managed by the operator. Sign in or reset your password.' });
 
     const signup = readSignupProfile(req.body);
     if (signup?.error) return res.status(400).json({ error: signup.error });
