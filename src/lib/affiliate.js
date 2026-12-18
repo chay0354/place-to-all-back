@@ -1,4 +1,5 @@
 import { supabase } from '../db.js';
+import { normalizeTierRate } from './admin-commission.js';
 
 /** Default tier share when profiles.affiliate_take_rate is null. */
 const AFFILIATE_DIRECT_RATE = 0.04;
@@ -222,7 +223,7 @@ export async function recordAgentCommission(buyerUserId, currency, buyAmount, to
   if (!ref || !isDirectAffiliateReferrerRole(ref.role)) return;
 
   const agentId = payer.referred_by_id;
-  const rate = Math.min(MAX_COMMISSION_TIER_RATE, Math.max(0, Number(directRate) || AFFILIATE_DIRECT_RATE));
+  const rate = normalizeTierRate(directRate, AFFILIATE_DIRECT_RATE);
   const commissionAmount = buyAmount * rate;
   if (commissionAmount <= 0) return;
 
@@ -274,7 +275,7 @@ export async function recordSuperAgentCommission(buyerUserId, currency, buyAmoun
   const superAgentId = await resolveSuperAgentTierId(buyerUserId);
   if (!superAgentId) return;
 
-  const rate = Math.min(MAX_COMMISSION_TIER_RATE, Math.max(0, Number(tierRate) || SUPER_AGENT_TIER_RATE));
+  const rate = normalizeTierRate(tierRate, SUPER_AGENT_TIER_RATE);
   const commissionAmount = buyAmount * rate;
   if (commissionAmount <= 0) return;
 
@@ -329,7 +330,7 @@ export async function recordSuperSuperAgentCommission(buyerUserId, currency, buy
   const id = await resolveSuperSuperAgentTierId(buyerUserId);
   if (!id) return;
 
-  const rate = Math.min(MAX_COMMISSION_TIER_RATE, Math.max(0, Number(tierRate) || SUPER_SUPER_TIER_RATE));
+  const rate = normalizeTierRate(tierRate, SUPER_SUPER_TIER_RATE);
   const commissionAmount = buyAmount * rate;
   if (commissionAmount <= 0) return;
 
@@ -377,3 +378,4 @@ export async function recordSuperSuperAgentCommission(buyerUserId, currency, buy
     },
   });
 }
+

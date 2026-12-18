@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { randomBytes } from 'node:crypto';
 import { supabase } from '../db.js';
+import { parseAffiliatePercent, parseExpectedRate } from '../lib/admin-commission.js';
 
 export const adminRouter = Router();
 const OPERATOR_EMAIL = (process.env.ADMIN_OPERATOR_EMAIL || 'admin@admin.com').toLowerCase().trim();
@@ -59,7 +60,7 @@ async function listProfiles() {
   const rows = [];
   for (let offset = 0; ; offset += 200) {
     const { data, error } = await supabase.from('profiles')
-      .select('id, username, display_name, referred_by_id, created_at, role')
+      .select('id, username, display_name, referred_by_id, created_at, role, affiliate_take_rate')
       .order('id').range(offset, offset + 199);
     if (error) throw error;
     rows.push(...(data || []));
@@ -94,6 +95,8 @@ async function directory() {
       id: u.id, email: u.email || null, role: p?.role || 'regular',
       username: p?.username || null, display_name: p?.display_name || null,
       created_at: p?.created_at || u.created_at, referred_by_id: p?.referred_by_id || null,
+      affiliateTakeRate: p?.affiliate_take_rate == null ? null : Number(p.affiliate_take_rate),
+      affiliateTakePercent: p?.affiliate_take_rate == null ? null : Math.round(Number(p.affiliate_take_rate) * 10000) / 100,
       invitedCount: counts[u.id] || 0, wallets: walletMap[u.id] || [],
       email_confirmed: Boolean(u.email_confirmed_at), profile_exists: Boolean(p),
       is_operator: emailOf(u) === OPERATOR_EMAIL,
@@ -110,6 +113,23 @@ adminRouter.get('/users', async (req, res) => {
   try { const users = await directory(); res.json({ users, total: users.length }); }
   catch(e) { sendError(res,e); }
 });
+// Operator-only ledger analytics. The database aggregates the full requested
+// period, not a capped page of transactions, and never sums different currencies.
+adminRouter.get('/analytics', async (req,res) => {
+  try {
+    const agent = req.query.agentId || null;
+    const period = req.query.period || '30';
+    if (agent !== null && (typeof agent !== 'string' || !UUID.test(agent))) throw fail('Select a valid agent');
+    if (!['7','30','90','all'].includes(period)) throw fail('Select a valid analytics period');
+    const now = new Date();
+    const from = period === 'all' ? null : new Date(now.getTime() - Number(period)*86400000).toISOString();
+    const {data,error} = await supabase.rpc('admin_affiliate_analytics', {
+      p_actor:req.admin.id, p_agent:agent, p_from:from, p_to:now.toISOString(),
+    });
+    if (error) throw error;
+    res.json(data);
+  } catch(e) { sendError(res,e); }
+});
 adminRouter.get('/agents', async (req,res) => {
   try { res.json((await directory()).filter(u => ROLES.slice(1).includes(u.role))); }
   catch(e) { sendError(res,e); }
@@ -125,11 +145,17 @@ adminRouter.get('/invites/:referrerId', async (req,res) => {
   } catch(e) { sendError(res,e); }
 });
 
-async function setProfile({ target, role, parent, actor, expectedRole, expectedParent, name = null }) {
-  const { data, error } = await supabase.rpc('admin_set_affiliate_profile', {
+async function setProfile({ target, role, parent, actor, expectedRole, expectedParent, name = null, rate, expectedRate = null }) {
+  const params = {
     p_target: target, p_role: role, p_parent: parent, p_actor: actor,
     p_expected_role: expectedRole, p_expected_parent: expectedParent, p_display_name: name,
-  });
+  };
+  // Keep older clients working; only mutate commission if explicitly requested.
+  const { data, error } = rate === undefined
+    ? await supabase.rpc('admin_set_affiliate_profile', params)
+    : await supabase.rpc('admin_set_affiliate_profile_with_rate', {
+        ...params, p_rate: rate, p_expected_rate: expectedRate,
+      });
   if (error) throw error;
   return data;
 }
@@ -155,6 +181,7 @@ adminRouter.post('/users', async (req,res) => {
     const email = String(req.body?.email || '').trim().toLowerCase();
     const name = String(req.body?.name || '').trim();
     if (role === 'regular') throw fail('Choose an agent tier for a new agent');
+    const rate = req.body.affiliateTakePercent === undefined ? undefined : parseAffiliatePercent(req.body.affiliateTakePercent);
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) throw fail('Enter a valid email address');
     if (email === OPERATOR_EMAIL) throw fail('The operator account cannot be created here');
     if (name.length < 2 || name.length > 100) throw fail('Enter a name (2–100 characters)');
@@ -175,7 +202,7 @@ adminRouter.post('/users', async (req,res) => {
     }
     newId = data?.user?.id;
     if (!newId) throw new Error('Auth did not return an account ID');
-    const profile = await setProfile({target:newId,role,parent,actor:req.admin.id,expectedRole:'regular',expectedParent:null,name});
+    const profile = await setProfile({target:newId,role,parent,actor:req.admin.id,expectedRole:'regular',expectedParent:null,name,rate});
     res.status(201).json({ok:true,...profile,email,requiresPasswordReset:!supplied});
   } catch(e) {
     if (newId) {
@@ -198,7 +225,13 @@ adminRouter.patch('/users/:id', async (req,res) => {
     const expectedRole = req.body?.expectedRole;
     const expectedParent = req.body?.expectedParent ?? null;
     if (!ROLES.includes(expectedRole) || (expectedParent !== null && !UUID.test(expectedParent))) throw fail('Refresh the directory and try again');
-    const profile = await setProfile({target:id,role,parent,actor:req.admin.id,expectedRole,expectedParent});
+    let rate, expectedRate;
+    if (Object.prototype.hasOwnProperty.call(req.body, 'affiliateTakePercent')) {
+      if (role === 'regular') throw fail('Commission settings require an agent account');
+      rate = parseAffiliatePercent(req.body.affiliateTakePercent);
+      expectedRate = parseExpectedRate(req.body.expectedAffiliateTakeRate);
+    }
+    const profile = await setProfile({target:id,role,parent,actor:req.admin.id,expectedRole,expectedParent,rate,expectedRate});
     res.json({ok:true,...profile});
   } catch(e) { sendError(res,e); }
 });
@@ -218,3 +251,4 @@ function promote(from,to) {
 }
 adminRouter.post('/promote-to-super-agent', promote('agent','super_agent'));
 adminRouter.post('/promote-to-super-super-agent', promote('super_agent','super_super_agent'));
+
