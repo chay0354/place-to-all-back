@@ -130,6 +130,58 @@ adminRouter.get('/analytics', async (req,res) => {
     res.json(data);
   } catch(e) { sendError(res,e); }
 });
+
+// Platform-wide read models are only reachable through the operator guard above.
+function platformPeriod(query) {
+  const period = query.period ?? 'all';
+  if (!['7','30','90','all'].includes(period)) throw fail('Select a valid period');
+  const now = new Date();
+  return {p_from:period==='all'?null:new Date(now.getTime()-Number(period)*86400000).toISOString(),p_to:now.toISOString()};
+}
+function pageOffset(value) {
+  if (value == null) return 0;
+  if (typeof value !== 'string' || !/^\d{1,7}$/.test(value)) throw fail('Invalid page');
+  return Number(value);
+}
+function optionalFilter(value, regex) {
+  if (value == null || value === '') return null;
+  if (typeof value !== 'string' || !regex.test(value)) throw fail('Invalid filter');
+  return value;
+}
+adminRouter.get('/overview', async (req,res) => {
+  try {
+    const {data,error}=await supabase.rpc('admin_platform_overview',platformPeriod(req.query));
+    if(error) throw error;
+    res.json(data);
+  } catch(e) {sendError(res,e);}
+});
+adminRouter.get('/transactions', async (req,res) => {
+  try {
+    const {data,error}=await supabase.rpc('admin_platform_transactions',{
+      ...platformPeriod(req.query),p_type:optionalFilter(req.query.type,/^[a-zA-Z0-9_-]{1,60}$/),
+      p_currency:optionalFilter(req.query.currency,/^[A-Z0-9_-]{1,30}$/),
+      p_user:optionalFilter(req.query.userId,UUID),p_id:optionalFilter(req.query.id,UUID),
+      p_offset:pageOffset(req.query.offset),p_limit:50,
+    });
+    if(error) throw error;
+    res.json(data);
+  } catch(e) {sendError(res,e);}
+});
+adminRouter.get('/audit', async (req,res) => {
+  try {
+    const range=platformPeriod(req.query),offset=pageOffset(req.query.offset);
+    let query=supabase.from('admin_agent_changes')
+      .select('id,actor_id,target_id,before_role,after_role,before_parent,after_parent,before_affiliate_take_rate,after_affiliate_take_rate,affiliate_rate_changed,created_at',{count:'exact'})
+      .lt('created_at',range.p_to);
+    if(range.p_from) query=query.gte('created_at',range.p_from);
+    const target=optionalFilter(req.query.userId,UUID);
+    if(target) query=query.eq('target_id',target);
+    const {data,error,count}=await query.order('created_at',{ascending:false}).order('id',{ascending:false}).range(offset,offset+49);
+    if(error) throw error;
+    res.json({rows:data,total:count});
+  } catch(e) {sendError(res,e);}
+});
+
 adminRouter.get('/agents', async (req,res) => {
   try { res.json((await directory()).filter(u => ROLES.slice(1).includes(u.role))); }
   catch(e) { sendError(res,e); }
