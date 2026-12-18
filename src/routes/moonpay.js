@@ -2,13 +2,14 @@
  * MoonPay: get signed buy URL and webhook to credit user ledger when payment completes.
  */
 
-import crypto from 'crypto';
+import { verifyMoonPaySignature } from '../lib/webhook-verification.js';
+import { allowSimulatedLedger, liveMoonPayConfigured } from '../lib/ledger-mode.js';
 import { Router } from 'express';
 import { getSignedMoonPayUrl, isEvmCurrency, getMoonPayFixedWalletForCurrency } from '../lib/moonpay.js';
-import { applyFee, recordFee } from '../lib/fee.js';
+import { applyFee, resolveAdminFeeRecipientUserId } from '../lib/fee.js';
 import { splitAndSendEth } from '../lib/send-eth.js';
 import { supabase } from '../db.js';
-import { getActivePaymentLinkByToken, deactivatePaymentLinkById } from '../lib/payment-link.js';
+import { getActivePaymentLinkByToken } from '../lib/payment-link.js';
 import { getPublicFrontendOrigin } from '../lib/public-frontend-url.js';
 
 const platformReceivesMoonPay = () =>
@@ -19,29 +20,6 @@ const PAYMENT_LINK_REF_PREFIX = 'paylink:';
 
 export const moonpayRouter = Router();
 
-/** Verify MoonPay webhook signature (Moonpay-Signature-V2: t=timestamp,s=signature). */
-function verifyMoonPaySignature(payload, signatureHeader, secret) {
-  try {
-    if (!secret || !signatureHeader) return false;
-    const parts = signatureHeader.split(',').reduce((acc, part) => {
-      const [k, v] = part.trim().split('=');
-      if (k && v) acc[k] = v;
-      return acc;
-    }, {});
-    const timestamp = parts.t;
-    const sig = parts.s;
-    if (!timestamp || !sig) return false;
-    const body = typeof payload === 'string' ? payload : JSON.stringify(payload);
-    const message = body + '.' + timestamp;
-    const expected = crypto.createHmac('sha256', secret).update(message).digest('hex');
-    const sigBuf = Buffer.from(sig, 'hex');
-    const expBuf = Buffer.from(expected, 'hex');
-    return sigBuf.length === expBuf.length && crypto.timingSafeEqual(sigBuf, expBuf);
-  } catch (_) {
-    return false;
-  }
-}
-
 /**
  * GET /api/moonpay/url?currencyCode=eth&baseCurrencyCode=usd&baseCurrencyAmount=50&quoteCurrencyAmount=0.01&lockAmount
  * Returns signed MoonPay URL. Pass quoteCurrencyAmount (crypto from your Amount field) and baseCurrencyAmount (USD);
@@ -49,6 +27,7 @@ function verifyMoonPaySignature(payload, signatureHeader, secret) {
  */
 moonpayRouter.get('/url', async (req, res) => {
   try {
+    if (!allowSimulatedLedger() && (!liveMoonPayConfigured() || platformReceivesMoonPay())) return res.status(503).json({ error: 'Live MoonPay checkout is not configured. No payment was initiated.' });
     const userId = req.headers['x-user-id'];
     if (!userId) return res.status(401).json({ error: 'Missing X-User-Id' });
 
@@ -114,6 +93,7 @@ moonpayRouter.get('/url', async (req, res) => {
  */
 moonpayRouter.get('/payment-link-url', async (req, res) => {
   try {
+    if (!allowSimulatedLedger() && (!liveMoonPayConfigured() || platformReceivesMoonPay())) return res.status(503).json({ error: 'Live MoonPay checkout is not configured. No payment was initiated.' });
     const linkToken = (req.query.token || '').toString().trim();
     if (!linkToken) return res.status(400).json({ error: 'Missing payment link token' });
 
@@ -186,19 +166,21 @@ moonpayRouter.get('/payment-link-url', async (req, res) => {
  */
 moonpayRouter.post('/webhook', async (req, res) => {
   try {
+    const webhookKey = process.env.MOONPAY_WEBHOOK_KEY;
+    if (!webhookKey) return res.status(503).json({ error: 'Webhook verification is not configured' });
+    if (!verifyMoonPaySignature(req.rawBody, req.headers['moonpay-signature-v2'], webhookKey)) {
+      return res.status(401).json({ error: 'Invalid webhook signature' });
+    }
+    if (!allowSimulatedLedger() && (!liveMoonPayConfigured() || platformReceivesMoonPay())) {
+      return res.status(503).json({ error: 'Live payment settlement is not configured' });
+    }
     const { type, data, externalCustomerId } = req.body || {};
+    if (!allowSimulatedLedger() && (data?.isTest === true || data?.isSandbox === true)) {
+      return res.status(400).json({ error: 'Sandbox payment cannot credit the production ledger' });
+    }
     const userId = externalCustomerId || data?.externalCustomerId;
     if (!userId) {
       return res.status(400).json({ error: 'Missing externalCustomerId' });
-    }
-
-    const webhookKey = process.env.MOONPAY_WEBHOOK_KEY;
-    const sigHeader = req.headers['moonpay-signature-v2'] || req.headers['moonpay-signature'];
-    if (webhookKey && sigHeader) {
-      const raw = req.rawBody ?? JSON.stringify(req.body);
-      if (!verifyMoonPaySignature(raw, sigHeader, webhookKey)) {
-        return res.status(401).json({ error: 'Invalid signature' });
-      }
     }
 
     if (type !== 'transaction_updated' && type !== 'transaction_created') {
@@ -249,61 +231,25 @@ moonpayRouter.post('/webhook', async (req, res) => {
       const userAddress = coinbaseRow?.delivery_address || coinbaseRow?.default_address || coinbaseRow?.wallet_id;
       if (userAddress && String(userAddress).startsWith('0x')) {
         const sendResult = await splitAndSendEth(userAddress, feeCollectionAddress, amount);
-        if (!sendResult.ok) {
-          console.error('[MoonPay webhook] On-chain split failed for', moonpayTxId, '- crediting ledger only; check platform wallet balance');
-        }
+        if (!sendResult.ok) throw new Error('On-chain settlement failed; no ledger credit was issued');
       }
     }
 
-    const { data: userWallet, error: walletErr } = await supabase
-      .from('wallets')
-      .select('*')
-      .eq('user_id', userId)
-      .eq('currency', currencyCode)
-      .maybeSingle();
-
-    let walletId;
-    let newBalance;
-
-    if (walletErr) throw walletErr;
-    if (userWallet) {
-      walletId = userWallet.id;
-      newBalance = Number(userWallet.balance) + netAmount;
-      const { error: upd } = await supabase
-        .from('wallets')
-        .update({ balance: newBalance, updated_at: new Date().toISOString() })
-        .eq('id', walletId);
-      if (upd) throw upd;
-    } else {
-      const { data: created, error: ins } = await supabase
-        .from('wallets')
-        .insert({ user_id: userId, currency: currencyCode, balance: netAmount })
-        .select()
-        .single();
-      if (ins) throw ins;
-      walletId = created.id;
-      newBalance = netAmount;
-    }
-
-    const linkMeta = paymentLink ? { payment_link_id: paymentLink.id, guest_payment_link: true } : {};
-
-    await supabase.from('transactions').insert({
-      from_wallet_id: null,
-      to_wallet_id: walletId,
-      amount: netAmount,
-      type: 'buy',
-      metadata: { moonpay_transaction_id: moonpayTxId, source: 'moonpay', ...linkMeta },
+    const { data: authUser, error: authError } = await supabase.auth.admin.getUserById(userId);
+    if (authError || !authUser?.user) return res.status(400).json({ error: 'Payment recipient not found' });
+    const feeUserId = feeAmount > 0 ? await resolveAdminFeeRecipientUserId() : null;
+    const { data: settlement, error: settlementError } = await supabase.rpc('settle_verified_moonpay', {
+      p_transaction_id: String(moonpayTxId),
+      p_user_id: userId,
+      p_currency: currencyCode,
+      p_net: netAmount,
+      p_fee: feeAmount,
+      p_fee_user: feeUserId,
+      p_link_id: paymentLink?.id || null,
     });
-
-    if (feeAmount > 0) {
-      await recordFee(currencyCode, feeAmount, {
-        metadata: { source: 'moonpay', moonpay_transaction_id: moonpayTxId, ...linkMeta },
-      });
-    }
-
-    if (paymentLink) {
-      await deactivatePaymentLinkById(paymentLink.id);
-    }
+    if (settlementError) throw settlementError;
+    if (settlement?.duplicate) return res.status(200).json({ received: true, duplicate: true });
+    if (!settlement?.credited) throw new Error('Payment was not settled');
 
     console.log('[MoonPay webhook] Credited', netAmount, currencyCode, feeAmount ? `(fee ${feeAmount})` : '', 'for user', userId);
     res.status(200).json({ received: true, credited: true });

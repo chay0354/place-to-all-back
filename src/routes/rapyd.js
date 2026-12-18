@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { allowSimulatedLedger, liveRapydConfigured } from '../lib/ledger-mode.js';
 import crypto from 'crypto';
 import { supabase } from '../db.js';
 import { createCheckout, verifyWebhookSignature, getRapydConfig } from '../lib/rapyd.js';
@@ -29,13 +30,16 @@ export async function rapydWebhookHandler(req, res) {
   if (!paymentId) return res.status(200).send('OK');
 
   const webhookUrl = process.env.RAPYD_WEBHOOK_URL || '';
+  if (!webhookUrl || !getRapydConfig().secretKey || !getRapydConfig().accessKey) return res.status(503).send('Webhook verification is not configured');
   const salt = req.headers['salt'] || '';
   const timestamp = req.headers['timestamp'] || '';
   const signature = req.headers['signature'] || '';
   const ok = verifyWebhookSignature(webhookUrl, salt, timestamp, bodyString, signature);
-  if (!ok && webhookUrl) {
+  if (!ok || !salt || !timestamp) {
     return res.status(401).send('Invalid signature');
   }
+
+  if (!allowSimulatedLedger() && !liveRapydConfigured()) return res.status(503).send('Live payment settlement is not configured');
 
   const { data: existing } = await supabase.from('processed_rapyd_payments').select('rapyd_payment_id').eq('rapyd_payment_id', paymentId).maybeSingle();
   if (existing) return res.status(200).send('OK');
@@ -51,8 +55,21 @@ export async function rapydWebhookHandler(req, res) {
     return res.status(200).send('OK');
   }
 
-  await supabase.from('processed_rapyd_payments').insert({ rapyd_payment_id: paymentId });
-  await supabase.from('rapyd_checkouts').update({ status: 'completed' }).eq('id', checkout.id);
+  const paidAmount = Number(payload.data.amount);
+  const paidCurrency = String(payload.data.currency || '').toUpperCase();
+  if (!Number.isFinite(paidAmount) || paidAmount < Math.round(Number(checkout.fiat_amount)*100)/100 ||
+      paidCurrency !== String(checkout.fiat_currency).toUpperCase() || paidCurrency !== 'USD') {
+    return res.status(400).send('Payment does not match the checkout');
+  }
+  const { data: claimed, error: claimError } = await supabase.from('rapyd_checkouts')
+    .update({ status: 'completed' }).eq('id',checkout.id).eq('status','pending').select('id').maybeSingle();
+  if (claimError) return res.status(500).send('Unable to claim checkout');
+  if (!claimed) return res.status(200).send('OK');
+  const { error: recordError } = await supabase.from('processed_rapyd_payments').insert({ rapyd_payment_id: paymentId });
+  if (recordError) {
+    await supabase.from('rapyd_checkouts').update({ status: 'failed' }).eq('id', checkout.id);
+    return res.status(recordError.code === '23505' ? 200 : 500).send('Payment already processed or could not be recorded');
+  }
 
   try {
     const creditUserId = checkout.beneficiary_user_id || checkout.user_id;
@@ -83,10 +100,12 @@ rapydRouter.post('/checkout', async (req, res) => {
     const userId = req.headers['x-user-id'];
     if (!userId) return res.status(401).json({ error: 'Missing X-User-Id' });
 
+    if (!allowSimulatedLedger() && !liveRapydConfigured()) return res.status(503).json({ error: 'Live Rapyd checkout is not configured. No payment was initiated.' });
     const { accessKey, secretKey } = getRapydConfig();
     if (!accessKey || !secretKey) return res.status(503).json({ error: 'Rapyd not configured (RAPYD_ACCESS_KEY, RAPYD_SECRET_KEY)' });
 
     const { currency, cryptoAmount, fiatAmount, fiatCurrency = 'USD', beneficiaryUserId, paymentLinkToken } = req.body;
+    if (String(fiatCurrency).toUpperCase() !== 'USD') return res.status(400).json({error:'Only USD Rapyd settlement is supported'});
     const code = (currency || '').toUpperCase();
     if (!code) return res.status(400).json({ error: 'currency required' });
     const supported = await isSupportedCrypto(code);
@@ -104,7 +123,8 @@ rapydRouter.post('/checkout', async (req, res) => {
         fiatNum = Number(cryptoAmount) * priceUsd;
       }
     }
-    if (!(fiatNum > 0)) return res.status(400).json({ error: 'Provide fiatAmount (USD) or cryptoAmount' });
+    fiatNum = Math.round(fiatNum*100)/100;
+    if (!Number.isFinite(fiatNum) || !(fiatNum > 0)) return res.status(400).json({ error: 'Provide fiatAmount (USD) or cryptoAmount' });
 
     let beneficiary_user_id = null;
     let payment_link_token = null;

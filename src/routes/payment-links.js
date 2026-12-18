@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { denySimulatedLedger } from '../lib/ledger-mode.js';
 import { supabase } from '../db.js';
 import { generatePaymentLinkToken, getActivePaymentLinkByToken } from '../lib/payment-link.js';
 import { simulatePublicPaymentLinkPay } from '../lib/public-payment-link-pay.js';
@@ -108,7 +109,7 @@ paymentLinksRouter.get('/', async (req, res) => {
 });
 
 /** POST /api/payment-links/public/:token/simulate-pay — no auth; demo pay + deactivate link */
-paymentLinksRouter.post('/public/:token/simulate-pay', async (req, res) => {
+paymentLinksRouter.post('/public/:token/simulate-pay', denySimulatedLedger, async (req, res) => {
   try {
     const result = await simulatePublicPaymentLinkPay(req.params.token, req.body || {});
     res.status(201).json(result);

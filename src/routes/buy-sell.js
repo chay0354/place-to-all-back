@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { denySimulatedLedger } from '../lib/ledger-mode.js';
 import { supabase } from '../db.js';
 import { createBuyQuote, getSpotPriceUsd, isSupportedCrypto } from '../lib/coinbase.js';
 import { applyFee, recordFee, computeBuySplit, recordBuySystemFee } from '../lib/fee.js';
@@ -157,7 +158,7 @@ export async function fulfillBuyFromFiat(payerUserId, currencyCode, fiatAmount, 
 }
 
 /** Buy crypto: get crypto amount from Coinbase (buy quote), then credit user wallet from treasury */
-buySellRouter.post('/buy', async (req, res) => {
+buySellRouter.post('/buy', denySimulatedLedger, async (req, res) => {
   try {
     const payerUserId = req.headers['x-user-id'];
     if (!payerUserId) return res.status(401).json({ error: 'Missing X-User-Id' });
@@ -385,7 +386,7 @@ buySellRouter.post('/buy', async (req, res) => {
 });
 
 /** Sell crypto (test env: debit user wallet, credit treasury) */
-buySellRouter.post('/sell', async (req, res) => {
+buySellRouter.post('/sell', denySimulatedLedger, async (req, res) => {
   try {
     const userId = req.headers['x-user-id'];
     if (!userId) return res.status(401).json({ error: 'Missing X-User-Id' });

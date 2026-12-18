@@ -1,4 +1,6 @@
 import express from 'express';
+import { supabase } from './db.js';
+import { createRequireApiUser } from './lib/require-api-user.js';
 import cors from 'cors';
 import { walletsRouter } from './routes/wallets.js';
 import { transferRouter } from './routes/transfer.js';
@@ -71,7 +73,8 @@ app.use(cors(corsOptions));
 app.options('*', cors(corsOptions));
 // Rapyd webhook needs raw body for signature verification; register before json parser
 app.post('/api/rapyd/webhook', express.raw({ type: 'application/json' }), rapydWebhookHandler);
-app.use(express.json());
+app.use(express.json({ verify(req, _res, buf) { if (req.path.toLowerCase().replace(/\/+$/, '') === '/api/moonpay/webhook') req.rawBody = Buffer.from(buf); } }));
+app.use(createRequireApiUser(supabase.auth));
 
 app.use('/api/wallets', walletsRouter);
 app.use('/api/transfer', transferRouter);

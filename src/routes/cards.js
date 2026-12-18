@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { matchesWebhookSecret } from '../lib/webhook-verification.js';
 import { supabase } from '../db.js';
 import { getSpotPriceUsd } from '../lib/coinbase.js';
 
@@ -425,10 +426,8 @@ cardsRouter.post('/fund', async (req, res) => {
 cardsRouter.post('/webhook/reap', async (req, res) => {
   try {
     const secret = process.env.REAP_WEBHOOK_SECRET || '';
-    if (secret) {
-      const signature = String(req.headers['x-reap-signature'] || '');
-      if (signature !== secret) return res.status(401).json({ error: 'Invalid webhook signature' });
-    }
+    if (!secret) return res.status(503).json({ error: 'Webhook verification is not configured' });
+    if (!matchesWebhookSecret(req.headers['x-reap-signature'], secret)) return res.status(401).json({ error: 'Invalid webhook signature' });
 
     const reapCardId = String(req.body?.reap_card_id || '').trim();
     const amountUsdt = toNum(req.body?.amount_usdt);
