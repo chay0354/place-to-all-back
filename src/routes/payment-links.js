@@ -1,5 +1,6 @@
 import { Router } from 'express';
-import { denySimulatedLedger } from '../lib/ledger-mode.js';
+import { denySimulatedLedger, liveMoonPayConfigured } from '../lib/ledger-mode.js';
+import { getFeeRate } from '../lib/fee.js';
 import { supabase } from '../db.js';
 import { generatePaymentLinkToken, getActivePaymentLinkByToken } from '../lib/payment-link.js';
 import { simulatePublicPaymentLinkPay } from '../lib/public-payment-link-pay.js';
@@ -16,39 +17,62 @@ async function assertCanManagePaymentLinks(userId) {
   }
 }
 
-/** Same split as link creation: rate set for the agent, plus the earn percent they chose. */
-async function feePercentsForAgent(agentUserId) {
-  const platformPercent = 4;
-  let feeBasePercent = platformPercent;
-  let earnPercent = 4;
-  if (!agentUserId) return { feeBasePercent, earnPercent };
-
-  const { data: me } = await supabase
-    .from('profiles')
-    .select('affiliate_take_rate, referred_by_id')
-    .eq('id', agentUserId)
-    .maybeSingle();
-
-  if (me?.affiliate_take_rate != null && me.affiliate_take_rate !== '') {
-    const n = Math.round(Number(me.affiliate_take_rate) * 10000) / 100;
-    if (Number.isFinite(n)) earnPercent = n;
-  }
-
-  if (me?.referred_by_id) {
-    const { data: setting, error } = await supabase
-      .from('affiliation_team_settings')
-      .select('earn_rate')
-      .eq('manager_id', me.referred_by_id)
-      .eq('member_id', agentUserId)
-      .maybeSingle();
-    if (!error && setting?.earn_rate != null && setting.earn_rate !== '') {
-      const n = Math.round(Number(setting.earn_rate) * 10000) / 100;
-      if (Number.isFinite(n)) feeBasePercent = n;
-    }
-  }
-
-  return { feeBasePercent, earnPercent };
+/** Guest checkout ledger configuration; provider checkout pricing is separate. */
+function guestFeePreview() {
+  const providerHandlesEcosystemFee = ['true','1'].includes(process.env.MOONPAY_USE_ECOSYSTEM_FEE);
+  const platformReceivesMoonPay = ['true','1'].includes(process.env.PLATFORM_RECEIVES_MOONPAY);
+  return {
+    ledgerFeePercent: providerHandlesEcosystemFee ? 0 : Math.round(getFeeRate() * 1e8) / 1e6,
+    providerHandlesEcosystemFee,
+    liveCheckoutConfigured: liveMoonPayConfigured() && !platformReceivesMoonPay,
+  };
 }
+
+/** Authenticated, own-account tools for the two management workspaces. */
+paymentLinksRouter.get('/fee-preview', async (req, res) => {
+  try {
+    const userId = req.headers['x-user-id'];
+    if (!userId) return res.status(401).json({ error: 'Missing X-User-Id' });
+    await assertCanManagePaymentLinks(userId);
+    res.set('Cache-Control', 'no-store').json(guestFeePreview());
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+paymentLinksRouter.get('/history', async (req, res) => {
+  try {
+    const userId = req.headers['x-user-id'];
+    if (!userId) return res.status(401).json({ error: 'Missing X-User-Id' });
+    await assertCanManagePaymentLinks(userId);
+    const page = req.query.page ?? '0';
+    if (typeof page !== 'string' || !/^\d{1,5}$/.test(page)) return res.status(400).json({ error: 'Invalid page' });
+    const offset = Number(page) * 50;
+    const { data, error, count } = await supabase.from('payment_links')
+      .select('id, token, title, currency, amount, active, created_at', { count: 'exact' })
+      .eq('agent_user_id', userId).order('created_at', { ascending: false }).order('id', { ascending: false }).range(offset, offset + 49);
+    if (error) throw error;
+    res.set('Cache-Control', 'no-store').json({ rows: data || [], total: count || 0 });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+paymentLinksRouter.patch('/:id/deactivate', async (req, res) => {
+  try {
+    const userId = req.headers['x-user-id'];
+    if (!userId) return res.status(401).json({ error: 'Missing X-User-Id' });
+    await assertCanManagePaymentLinks(userId);
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(req.params.id)) return res.status(400).json({ error: 'Invalid link' });
+    const { data, error } = await supabase.from('payment_links').update({ active: false })
+      .eq('agent_user_id', userId).eq('id', req.params.id).select('id').maybeSingle();
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: 'Payment link not found' });
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
 
 /** POST /api/payment-links — create link */
 paymentLinksRouter.post('/', async (req, res) => {
@@ -59,13 +83,15 @@ paymentLinksRouter.post('/', async (req, res) => {
 
     const { currency = 'USDT', amount, title } = req.body;
     const code = String(currency || 'USDT').toUpperCase();
+    if (!['USDT', 'USDC', 'BTC', 'ETH'].includes(code)) return res.status(400).json({ error: 'Unsupported currency' });
     const token = generatePaymentLinkToken();
     const amountNum = amount != null && amount !== '' ? Number(amount) : null;
-    if (amountNum == null || Number.isNaN(amountNum) || amountNum <= 0) {
+    if (amountNum == null || !Number.isFinite(amountNum) || amountNum <= 0) {
       return res.status(400).json({ error: 'Amount is required and must be greater than 0' });
     }
 
-    await supabase.from('payment_links').update({ active: false }).eq('agent_user_id', userId).eq('active', true);
+    const { error: deactivateError } = await supabase.from('payment_links').update({ active: false }).eq('agent_user_id', userId).eq('active', true);
+    if (deactivateError) throw deactivateError;
 
     const { data: row, error } = await supabase
       .from('payment_links')
@@ -131,7 +157,7 @@ paymentLinksRouter.get('/public/:token', async (req, res) => {
       .maybeSingle();
 
     const depositAddress = cw?.delivery_address || cw?.default_address || null;
-    const fees = await feePercentsForAgent(link.agent_user_id);
+    const fees = guestFeePreview();
 
     res.json({
       title: link.title,
@@ -139,8 +165,11 @@ paymentLinksRouter.get('/public/:token', async (req, res) => {
       amount: link.amount != null ? Number(link.amount) : null,
       depositAddress,
       agentUserId: link.agent_user_id,
-      feeBasePercent: fees.feeBasePercent,
-      earnPercent: fees.earnPercent,
+      // Legacy fields contain no private affiliate or manager rates.
+      feeBasePercent: fees.ledgerFeePercent,
+      earnPercent: 0,
+      ledgerFeePercent: fees.ledgerFeePercent,
+      providerHandlesEcosystemFee: fees.providerHandlesEcosystemFee,
     });
   } catch (e) {
     res.status(500).json({ error: e.message });
