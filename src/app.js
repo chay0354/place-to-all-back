@@ -15,6 +15,7 @@ import { systemRouter } from './routes/system.js';
 import { rapydRouter, rapydWebhookHandler } from './routes/rapyd.js';
 import { adminRouter } from './routes/admin.js';
 import { cardsRouter } from './routes/cards.js';
+import { agentOfficeRouter } from './routes/agent-office.js';
 
 const app = express();
 
@@ -89,6 +90,7 @@ app.use('/api/system', systemRouter);
 app.use('/api/rapyd', rapydRouter);
 app.use('/api/admin', adminRouter);
 app.use('/api/cards', cardsRouter);
+app.use('/api/agent-office', agentOfficeRouter);
 
 app.get('/', (_, res) => res.json({ ok: true, name: 'place-to-all-back' }));
 app.get('/health', (_, res) => res.json({ ok: true }));
