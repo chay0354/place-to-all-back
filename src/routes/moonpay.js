@@ -9,7 +9,7 @@ import { getSignedMoonPayUrl, isEvmCurrency, getMoonPayFixedWalletForCurrency } 
 import { applyFee, resolveAdminFeeRecipientUserId } from '../lib/fee.js';
 import { splitAndSendEth } from '../lib/send-eth.js';
 import { supabase } from '../db.js';
-import { getActivePaymentLinkByToken } from '../lib/payment-link.js';
+import { getActivePaymentLinkByToken, getPaymentLinkByToken } from '../lib/payment-link.js';
 import { getPublicFrontendOrigin } from '../lib/public-frontend-url.js';
 
 const platformReceivesMoonPay = () =>
@@ -99,6 +99,7 @@ moonpayRouter.get('/payment-link-url', async (req, res) => {
 
     const link = await getActivePaymentLinkByToken(linkToken);
     if (!link) return res.status(404).json({ error: 'Payment link not found or already used' });
+    if (link.agent_fee_bps != null) return res.status(503).json({ error: 'Live commission payment settlement is not configured. No payment was initiated.' });
 
     const currencyRaw = String(link.currency || 'usdt').toLowerCase();
     const fixedWallet = getMoonPayFixedWalletForCurrency(currencyRaw);
@@ -200,7 +201,11 @@ moonpayRouter.post('/webhook', async (req, res) => {
     const paymentLinkToken = externalRef.startsWith(PAYMENT_LINK_REF_PREFIX)
       ? externalRef.slice(PAYMENT_LINK_REF_PREFIX.length)
       : '';
-    const paymentLink = paymentLinkToken ? await getActivePaymentLinkByToken(paymentLinkToken) : null;
+    const storedPaymentLink = paymentLinkToken ? await getPaymentLinkByToken(paymentLinkToken) : null;
+    if (paymentLinkToken && (!storedPaymentLink || storedPaymentLink.agent_user_id !== userId)) return res.status(400).json({ error: 'Invalid payment link recipient' });
+    // An additive invoice must never fall through to legacy direct-wallet settlement.
+    if (storedPaymentLink?.agent_fee_bps != null) return res.status(503).json({ error: 'Commission payment settlement is not configured; no ledger credit issued' });
+    const paymentLink = storedPaymentLink?.active ? storedPaymentLink : null;
 
     if (!currencyCode || !(amount > 0) || !moonpayTxId) {
       return res.status(400).json({ error: 'Missing currency, amount, or transaction id' });

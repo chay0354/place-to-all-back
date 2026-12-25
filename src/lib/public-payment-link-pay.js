@@ -1,5 +1,6 @@
 import { supabase } from '../db.js';
-import { computeBuySplit, recordBuySystemFee } from './fee.js';
+import { allowSimulatedLedger } from './ledger-mode.js';
+import { computeBuySplit, recordBuySystemFee, resolveAdminFeeRecipientUserId } from './fee.js';
 import { isSupportedCrypto } from './coinbase.js';
 import { getActivePaymentLinkByToken, deactivatePaymentLinkById } from './payment-link.js';
 
@@ -12,6 +13,7 @@ const GUEST_FLAGS = { hasAffiliate: false, hasSuperUpline: false, hasSuperSuperU
  * @param {{ amount?: number }} body - required only when the link has no fixed amount
  */
 export async function simulatePublicPaymentLinkPay(rawToken, body = {}) {
+  if (!allowSimulatedLedger()) throw new Error('Simulated ledger transactions are disabled.');
   const token = String(rawToken || '').trim();
   if (!token) throw new Error('Invalid payment link');
 
@@ -34,6 +36,12 @@ export async function simulatePublicPaymentLinkPay(rawToken, body = {}) {
     throw new Error('Amount does not match this payment link');
   }
 
+  if (link.agent_fee_bps != null) {
+    const feeUserId = await resolveAdminFeeRecipientUserId();
+    const {data,error}=await supabase.rpc('simulate_additive_payment_link',{p_link_id:link.id,p_fee_user:feeUserId});
+    if(error) throw error;
+    return data;
+  }
   const creditUserId = link.agent_user_id;
   const { userNet, systemFee } = computeBuySplit(amountNum, GUEST_FLAGS);
 

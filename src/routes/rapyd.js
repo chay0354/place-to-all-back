@@ -5,7 +5,7 @@ import { supabase } from '../db.js';
 import { createCheckout, verifyWebhookSignature, getRapydConfig } from '../lib/rapyd.js';
 import { fulfillBuyFromFiat } from './buy-sell.js';
 import { isSupportedCrypto } from '../lib/coinbase.js';
-import { assertValidPaymentLinkForAgent, getActivePaymentLinkByToken } from '../lib/payment-link.js';
+import { assertValidPaymentLinkForAgent, getActivePaymentLinkByToken, getPaymentLinkByToken } from '../lib/payment-link.js';
 import { getPublicFrontendOrigin } from '../lib/public-frontend-url.js';
 
 export const rapydRouter = Router();
@@ -55,6 +55,12 @@ export async function rapydWebhookHandler(req, res) {
     return res.status(200).send('OK');
   }
 
+  if (checkout.payment_link_token) {
+    try {
+      const storedLink = await getPaymentLinkByToken(checkout.payment_link_token);
+      if (storedLink?.agent_fee_bps != null) return res.status(503).send('Commission payment settlement is not configured; no ledger credit issued');
+    } catch { return res.status(503).send('Unable to verify payment link'); }
+  }
   const paidAmount = Number(payload.data.amount);
   const paidCurrency = String(payload.data.currency || '').toUpperCase();
   if (!Number.isFinite(paidAmount) || paidAmount < Math.round(Number(checkout.fiat_amount)*100)/100 ||
@@ -134,6 +140,7 @@ rapydRouter.post('/checkout', async (req, res) => {
       }
       try {
         const link = await assertValidPaymentLinkForAgent(paymentLinkToken, beneficiaryUserId);
+        if (link.agent_fee_bps != null) return res.status(503).json({ error: 'Live commission payment settlement is not configured. No payment was initiated.' });
         beneficiary_user_id = link.agent_user_id;
         payment_link_token = paymentLinkToken;
       } catch (e) {

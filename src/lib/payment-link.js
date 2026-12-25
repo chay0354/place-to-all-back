@@ -20,6 +20,14 @@ export async function getActivePaymentLinkByToken(token) {
   return data || null;
 }
 
+/** Checkout callbacks must see the stored fee model even after a link is deactivated. */
+export async function getPaymentLinkByToken(token) {
+  if (!token || typeof token !== 'string') return null;
+  const {data,error}=await supabase.from('payment_links').select('*').eq('token',token.trim()).maybeSingle();
+  if(error) throw error;
+  return data || null;
+}
+
 /**
  * Validate token and that the link credits this user (any role).
  * @param {string} token
