@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { randomBytes } from 'node:crypto';
 import { supabase } from '../db.js';
+import { emailMfaStatus } from '../lib/email-mfa.js';
 import { parseAffiliatePercent, parseExpectedRate } from '../lib/admin-commission.js';
 
 export const adminRouter = Router();
@@ -22,6 +23,8 @@ async function requireAppAdmin(req, res, next) {
     if (req.get('x-user-id') && req.get('x-user-id') !== data.user.id) {
       return res.status(403).json({ error: 'Session does not match request' });
     }
+    const mfa = await emailMfaStatus(supabase,token,data.user);
+    if (mfa.required && !mfa.verified) return res.status(403).json({error:'Email verification required',code:'EMAIL_MFA_REQUIRED'});
     req.admin = data.user;
     next();
   } catch {
@@ -303,4 +306,5 @@ function promote(from,to) {
 }
 adminRouter.post('/promote-to-super-agent', promote('agent','super_agent'));
 adminRouter.post('/promote-to-super-super-agent', promote('super_agent','super_super_agent'));
+
 
