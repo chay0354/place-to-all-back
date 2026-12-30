@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { randomBytes } from 'node:crypto';
 import { supabase } from '../db.js';
+import { createPaymentLinkWorkspaceRouter } from './payment-link-workspaces.js';
 import { parseAffiliatePercent, parseExpectedRate } from '../lib/admin-commission.js';
 
 export const adminRouter = Router();
@@ -29,6 +30,8 @@ async function requireAppAdmin(req, res, next) {
   }
 }
 adminRouter.use(requireAppAdmin);
+// Only the verified operator creates their own office payment requests.
+adminRouter.use('/payment-links',createPaymentLinkWorkspaceRouter({scope:'office',operator:true,historyAtRoot:true}));
 
 function fail(message, status = 400) {
   return Object.assign(new Error(message), { status });
@@ -303,4 +306,5 @@ function promote(from,to) {
 }
 adminRouter.post('/promote-to-super-agent', promote('agent','super_agent'));
 adminRouter.post('/promote-to-super-super-agent', promote('super_agent','super_super_agent'));
+
 

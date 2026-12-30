@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { supabase } from '../db.js';
+import { createPaymentLinkWorkspaceRouter } from './payment-link-workspaces.js';
 
 export const agentOfficeRouter = Router();
 const ROLES = new Set(['agent','super_agent','super_super_agent']);
@@ -40,25 +41,5 @@ agentOfficeRouter.get('/report',async(req,res)=>{
   }
 });
 
-agentOfficeRouter.get('/links',async(req,res)=>{
-  try{
-    const page=req.query.page??'0';
-    if(typeof page!=='string'||!/^\d{1,5}$/.test(page)) return res.status(400).json({error:'Invalid page'});
-    const offset=Number(page)*50;
-    const {data,error,count}=await supabase.from('payment_links').select('id,token,title,currency,amount,active,created_at',{count:'exact'})
-      .eq('agent_user_id',req.authUser.id).order('created_at',{ascending:false}).order('id',{ascending:false}).range(offset,offset+49);
-    if(error)throw error;
-    res.json({rows:data,total:count});
-  }catch(e){console.error('[agent-office] links',e.message);res.status(500).json({error:'Could not load payment links'});}
-});
-
-agentOfficeRouter.patch('/links/:id/deactivate',async(req,res)=>{
-  if(!UUID.test(req.params.id))return res.status(400).json({error:'Invalid link'});
-  try{
-    const {data,error}=await supabase.from('payment_links').update({active:false}).eq('id',req.params.id)
-      .eq('agent_user_id',req.authUser.id).select('id').maybeSingle();
-    if(error)throw error;
-    if(!data)return res.status(404).json({error:'Payment link not found'});
-    res.json({ok:true});
-  }catch(e){console.error('[agent-office] deactivate',e.message);res.status(500).json({error:'Could not deactivate payment link'});}
-});
+// Office-only fee-bearing requests; all operations remain scoped to the verified agent.
+agentOfficeRouter.use('/links',createPaymentLinkWorkspaceRouter({scope:'office',historyAtRoot:true}));

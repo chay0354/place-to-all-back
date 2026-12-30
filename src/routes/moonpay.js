@@ -11,6 +11,7 @@ import { splitAndSendEth } from '../lib/send-eth.js';
 import { supabase } from '../db.js';
 import { getActivePaymentLinkByToken, getPaymentLinkByToken } from '../lib/payment-link.js';
 import { getPublicFrontendOrigin } from '../lib/public-frontend-url.js';
+import { moonpayAttemptState } from '../lib/payment-link-workspaces.js';
 
 const platformReceivesMoonPay = () =>
   process.env.PLATFORM_RECEIVES_MOONPAY === 'true' || process.env.PLATFORM_RECEIVES_MOONPAY === '1';
@@ -132,6 +133,12 @@ moonpayRouter.get('/payment-link-url', async (req, res) => {
       });
     }
 
+    // Fixed requests must use their stored crypto amount; do not sign an editable amount.
+    if (link.amount != null && Number(link.amount) > 0 &&
+        (!amountLocked || Math.abs(quoteCurrencyAmount-Number(link.amount)) > Math.max(1e-12,Number(link.amount)*1e-12))) {
+      return res.status(400).json({error:'The checkout amount must match this payment request.'});
+    }
+
     const platformWallet = process.env.PLATFORM_WALLET_ADDRESS;
     const evmRecipient =
       isEvmCurrency(currencyRaw) && recipientAddress && String(recipientAddress).startsWith('0x')
@@ -154,6 +161,12 @@ moonpayRouter.get('/payment-link-url', async (req, res) => {
       externalTransactionId: `${PAYMENT_LINK_REF_PREFIX}${link.token}`,
     });
 
+    // A created checkout URL is not proof of payment. Record it separately from provider events.
+    if (liveMoonPayConfigured() && !platformReceivesMoonPay()) {
+      const {error:trackingError}=await supabase.from('payment_links').update({checkout_started_at:new Date().toISOString()}).eq('id',link.id).eq('active',true);
+      if(trackingError)console.error('[payment-link] checkout tracking unavailable',trackingError.code);
+    }
+    res.set('Cache-Control','no-store');
     res.json({ url });
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -188,10 +201,6 @@ moonpayRouter.post('/webhook', async (req, res) => {
       return res.status(200).json({ received: true });
     }
 
-    if (data?.status !== 'completed') {
-      return res.status(200).json({ received: true });
-    }
-
     const rawCode = (data?.currency?.code || '').toUpperCase();
     const currencyCode = rawCode.replace(/_BASE$/, '') || rawCode;
     const amount = Number(data?.quoteCurrencyAmount);
@@ -205,7 +214,23 @@ moonpayRouter.post('/webhook', async (req, res) => {
     if (paymentLinkToken && (!storedPaymentLink || storedPaymentLink.agent_user_id !== userId)) return res.status(400).json({ error: 'Invalid payment link recipient' });
     // An additive invoice must never fall through to legacy direct-wallet settlement.
     if (storedPaymentLink?.agent_fee_bps != null) return res.status(503).json({ error: 'Commission payment settlement is not configured; no ledger credit issued' });
-    const paymentLink = storedPaymentLink?.active ? storedPaymentLink : null;
+    // Keep the original link reference even if the creator closed or replaced it after checkout.
+    const paymentLink = storedPaymentLink;
+    const attemptState=moonpayAttemptState(data?.status);
+    if (paymentLink && attemptState && typeof moonpayTxId==='string' && moonpayTxId.length<=200 &&
+        liveMoonPayConfigured() && !platformReceivesMoonPay() && data?.isTest!==true && data?.isSandbox!==true &&
+        (attemptState!=='completed' || (currencyCode && Number.isFinite(amount) && amount>0))) {
+      try {
+        const {error:trackingError}=await supabase.rpc('record_payment_link_moonpay_event',{
+          p_link:paymentLink.id,p_transaction:moonpayTxId,p_state:attemptState,
+          p_quote_amount:Number.isFinite(amount)&&amount>0?amount:null,p_currency:currencyCode||null,
+        });
+        if(trackingError)console.error('[payment-link] provider event tracking unavailable',trackingError.code);
+      }catch(e){console.error('[payment-link] provider event tracking failed');}
+    }
+    // Noncompleted callbacks only update progress. No ledger settlement is performed.
+    if (data?.status !== 'completed') return res.status(200).json({received:true});
+
 
     if (!currencyCode || !(amount > 0) || !moonpayTxId) {
       return res.status(400).json({ error: 'Missing currency, amount, or transaction id' });
@@ -263,3 +288,4 @@ moonpayRouter.post('/webhook', async (req, res) => {
     res.status(500).json({ error: e.message });
   }
 });
+

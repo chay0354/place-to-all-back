@@ -5,7 +5,7 @@ import { supabase } from '../db.js';
 import { createCheckout, verifyWebhookSignature, getRapydConfig } from '../lib/rapyd.js';
 import { fulfillBuyFromFiat } from './buy-sell.js';
 import { isSupportedCrypto } from '../lib/coinbase.js';
-import { assertValidPaymentLinkForAgent, getActivePaymentLinkByToken, getPaymentLinkByToken } from '../lib/payment-link.js';
+import { assertValidPaymentLinkForAgent, getPaymentLinkByToken } from '../lib/payment-link.js';
 import { getPublicFrontendOrigin } from '../lib/public-frontend-url.js';
 
 export const rapydRouter = Router();
@@ -55,10 +55,12 @@ export async function rapydWebhookHandler(req, res) {
     return res.status(200).send('OK');
   }
 
+  let storedLink=null;
   if (checkout.payment_link_token) {
     try {
-      const storedLink = await getPaymentLinkByToken(checkout.payment_link_token);
-      if (storedLink?.agent_fee_bps != null) return res.status(503).send('Commission payment settlement is not configured; no ledger credit issued');
+      storedLink=await getPaymentLinkByToken(checkout.payment_link_token);
+      if (!storedLink || storedLink.agent_user_id!==(checkout.beneficiary_user_id||checkout.user_id)) return res.status(400).send('Invalid payment link recipient');
+      if (storedLink.agent_fee_bps != null) return res.status(503).send('Commission payment settlement is not configured; no ledger credit issued');
     } catch { return res.status(503).send('Unable to verify payment link'); }
   }
   const paidAmount = Number(payload.data.amount);
@@ -81,9 +83,11 @@ export async function rapydWebhookHandler(req, res) {
     const creditUserId = checkout.beneficiary_user_id || checkout.user_id;
     const opts = creditUserId !== checkout.user_id ? { creditUserId } : {};
     const metadata = { source: 'rapyd', rapyd_payment_id: paymentId };
-    if (checkout.payment_link_token) {
-      const link = await getActivePaymentLinkByToken(checkout.payment_link_token);
-      if (link) metadata.payment_link_id = link.id;
+    if (storedLink) {
+      // The checkout remains linked even if the payer completes after replacement.
+      metadata.payment_link_id=storedLink.id;
+      metadata.rapyd_checkout_id=checkout.id;
+      metadata.payment_link_provider_verified=liveRapydConfigured();
     }
     await fulfillBuyFromFiat(
       checkout.user_id,
