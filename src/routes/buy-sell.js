@@ -123,6 +123,8 @@ export async function fulfillBuyFromFiat(payerUserId, currencyCode, fiatAmount, 
     user_id: creditUserId,
     payer_user_id: creditUserId !== payerUserId ? payerUserId : undefined,
     ...metadata,
+    // Store the actual quoted gross crypto quantity for verified payment-request status.
+    ...(metadata.payment_link_provider_verified === true ? {gross_crypto_amount:amountNum} : {}),
   };
 
   const { data: tx, error: txErr } = await supabase
