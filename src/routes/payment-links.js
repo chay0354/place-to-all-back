@@ -34,7 +34,8 @@ paymentLinksRouter.get('/public/:token', async (req, res) => {
 
     const depositAddress = cw?.delivery_address || cw?.default_address || null;
     const fees = guestFeePreview();
-    const additive = link.agent_fee_bps != null && link.system_fee_bps != null;
+    const commissionLink = link.agent_fee_bps != null && link.system_fee_bps != null;
+    const deducted = commissionLink && link.commission_mode === 'deducted';
 
     res.json({
       title: link.title,
@@ -43,15 +44,15 @@ paymentLinksRouter.get('/public/:token', async (req, res) => {
       depositAddress,
       agentUserId: link.agent_user_id,
       // Legacy fields contain no private affiliate or manager rates.
-      feeBasePercent: additive ? Number(link.system_fee_bps)/100 : fees.ledgerFeePercent,
-      earnPercent: additive ? Number(link.agent_fee_bps)/100 : 0,
-      ledgerFeePercent: additive ? Number(link.system_fee_bps)/100 : fees.ledgerFeePercent,
-      providerHandlesEcosystemFee: !additive && fees.providerHandlesEcosystemFee,
-      paymentModel: additive ? 'additive' : 'legacy',
-      ...(additive ? {
+      feeBasePercent: commissionLink ? Number(link.system_fee_bps)/100 : fees.ledgerFeePercent,
+      earnPercent: commissionLink ? Number(link.agent_fee_bps)/100 : 0,
+      ledgerFeePercent: commissionLink ? Number(link.system_fee_bps)/100 : fees.ledgerFeePercent,
+      providerHandlesEcosystemFee: !commissionLink && fees.providerHandlesEcosystemFee,
+      paymentModel: commissionLink ? (deducted ? 'deducted' : 'additive') : 'legacy',
+      ...(commissionLink ? {
         agentFeePercent: Number(link.agent_fee_bps)/100, systemFeePercent: Number(link.system_fee_bps)/100,
         agentFeeAmount: Number(link.agent_fee_amount), systemFeeAmount: Number(link.system_fee_amount),
-        totalAmount: Number(link.total_amount), liveCheckoutConfigured: false,
+        totalAmount: Number(link.total_amount), recipientAmount: Number(link.recipient_amount ?? link.amount), liveCheckoutConfigured: false,
       } : { liveCheckoutConfigured: fees.liveCheckoutConfigured }),
     });
   } catch (e) {

@@ -37,6 +37,7 @@ export async function simulatePublicPaymentLinkPay(rawToken, body = {}) {
   }
 
   if (link.agent_fee_bps != null) {
+    if(link.commission_mode==='deducted')throw new Error('Deducted commission checkout is not configured. No credit was issued.');
     const feeUserId = await resolveAdminFeeRecipientUserId();
     const {data,error}=await supabase.rpc('simulate_additive_payment_link',{p_link_id:link.id,p_fee_user:feeUserId});
     if(error) throw error;

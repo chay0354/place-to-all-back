@@ -15,7 +15,7 @@ export function guestFeePreview(scope='wallet') {
     providerHandlesEcosystemFee,
     liveCheckoutConfigured:liveMoonPayConfigured()&&!platformReceivesMoonPay,
     canSetAgentCommission:scope==='office',
-    ...(scope==='office'?{maxAgentCommissionPercent:6,additiveSystemFeePercent:4,additiveLiveCheckoutConfigured:false}:{})
+    ...(scope==='office'?{maxAgentCommissionPercent:6,commissionCalculation:'deducted',commissionSystemFeePercent:4,commissionLiveCheckoutConfigured:false,additiveSystemFeePercent:4,additiveLiveCheckoutConfigured:false}:{})
   };
 }
 
@@ -51,16 +51,18 @@ export function createPaymentLinkWorkspaceRouter({scope,operator=false,historyAt
   router.get('/history',history);
   router.get('/',historyAtRoot?history:wrap(async(req,res,owner)=>{
     const {data,error}=await scopeLinks(supabase.from('payment_links')
-      .select('id,token,title,currency,amount,active,created_at,agent_fee_bps,system_fee_bps,agent_fee_amount,system_fee_amount,total_amount')
+      .select('id,token,title,currency,amount,active,created_at,agent_fee_bps,system_fee_bps,agent_fee_amount,system_fee_amount,total_amount,commission_mode,recipient_amount')
       .eq('agent_user_id',owner).eq('active',true),scope).order('created_at',{ascending:false});
     if(error)throw error;
     return res.json(data||[]);
   }));
   router.post('/',wrap(async(req,res,owner)=>{
     const {code,amount,title,agentFeeBps}=parseLinkRequest(req.body||{},scope);
-    const {data,error}=await supabase.rpc('create_payment_link_scoped',{
+    // Keep the wallet's existing fee logic. Only new office requests use deductible fee snapshots.
+    const rpc=scope==='office'?'create_payment_link_deducted':'create_payment_link_scoped';
+    const {data,error}=await supabase.rpc(rpc,{
       p_owner:owner,p_token:generatePaymentLinkToken(),p_currency:code,p_amount:amount,p_title:title,
-      p_scope:scope,p_agent_fee_bps:agentFeeBps,p_operator:operator,
+      ...(scope==='wallet'?{p_scope:scope}:{}),p_agent_fee_bps:agentFeeBps,p_operator:operator,
     });
     if(error)throw error;
     return res.status(201).json({...data,payment_status:scope==='wallet'?'waiting':'unavailable'});

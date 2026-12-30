@@ -14,12 +14,12 @@ test('wallet rejects commission override even at zero',()=>{
   for(const agentFeePercent of [0,null,'0',6,undefined])assert.throws(()=>parseLinkRequest({...req,agentFeePercent},'wallet'),{status:403});
 });
 test('office requires explicit commission, including zero',()=>{
-  for(const [agentFeePercent,bps] of [['0',0],[0,0],['2.35',235],[6,600]])assert.equal(parseLinkRequest({amount:'100',agentFeePercent},'office').agentFeeBps,bps);
-  for(const v of [undefined,null,'',-1,6.01,1.001,'NaN',{},false])assert.throws(()=>parseLinkRequest({amount:'100',agentFeePercent:v},'office'));
+  for(const [agentFeePercent,bps] of [['0',0],[0,0],['2.35',235],[6,600]])assert.equal(parseLinkRequest({amount:'100',agentFeePercent,commissionCalculation:'deducted'},'office').agentFeeBps,bps);
+  for(const v of [undefined,null,'',-1,6.01,1.001,'NaN',{},false])assert.throws(()=>parseLinkRequest({amount:'100',agentFeePercent:v,commissionCalculation:'deducted'},'office'));
 });
 test('amount, currency and title are checked',()=>{
   for(const amount of [undefined,null,'',-1,0,'Infinity','foo',true])assert.throws(()=>parseLinkRequest({amount},'wallet'));
-  for(const amount of ['0.000000001','10000001','1.222222222'])assert.throws(()=>parseLinkRequest({amount,agentFeePercent:1},'office'));
+  for(const amount of ['0.000000001','10000001','1.222222222'])assert.throws(()=>parseLinkRequest({amount,agentFeePercent:1,commissionCalculation:'deducted'},'office'));
   assert.throws(()=>parseLinkRequest({amount:'1',currency:'XYZ'},'wallet'));
   assert.throws(()=>parseLinkRequest({amount:'1',title:1},'wallet'));
 });
@@ -34,4 +34,10 @@ test('provider statuses never infer completion from pending or unknown events',(
   for(const state of ['cancelled','failed','canceled'])assert.equal(moonpayAttemptState(state),'failed');
   assert.equal(moonpayAttemptState('completed'),'completed');
   assert.equal(moonpayAttemptState('unknown'),null);
+});
+
+test('stale additive clients cannot create a deducted link or request fee mode in wallet',()=>{
+  for(const mode of [undefined,'additive','other'])assert.throws(()=>parseLinkRequest({amount:'100',agentFeePercent:4,commissionCalculation:mode},'office'),{status:409});
+  assert.throws(()=>parseLinkRequest({amount:'100',commissionCalculation:'deducted'},'wallet'),{status:403});
+  assert.equal(parseLinkRequest({amount:'100',agentFeePercent:4,commissionCalculation:'deducted'},'office').agentFeeBps,400);
 });

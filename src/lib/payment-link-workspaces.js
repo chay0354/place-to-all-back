@@ -18,9 +18,10 @@ export function parseLinkRequest(body={},scope) {
   let agentFeeBps=null;
   if(scope==='wallet'){
     // Never interpret a client-supplied fee as an office request.
-    if(Object.prototype.hasOwnProperty.call(body,'agentFeePercent'))throw bad('Personal wallet links cannot include an agent commission. Use Agent Office.',403);
+    if(Object.prototype.hasOwnProperty.call(body,'agentFeePercent')||Object.prototype.hasOwnProperty.call(body,'commissionCalculation'))throw bad('Personal wallet links cannot include an agent commission. Use Agent Office.',403);
     if(typeof amount==='string'&&!/^\d+(?:\.\d{1,18})?$/.test(amount.trim()))throw bad('Enter a valid amount with up to 18 decimal places');
   }else{
+    if(body.commissionCalculation!=='deducted')throw bad('Payment fee calculation has changed. Refresh Agent Office before creating a link.',409);
     if(!['string','number'].includes(typeof agentFeePercent)||!/^\d+(?:\.\d{1,2})?$/.test(String(agentFeePercent))||
       !Number.isFinite(Number(agentFeePercent))||Number(agentFeePercent)<0||Number(agentFeePercent)>6)throw bad('Choose an agent commission from 0 to 6% (up to two decimal places)');
     if(!/^\d+(?:\.\d{1,8})?$/.test(String(amount))||Number(amount)<1e-8||Number(amount)>1e7)throw bad('Amount must be between 0.00000001 and 10000000, with up to eight decimal places');
