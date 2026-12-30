@@ -16,6 +16,8 @@ import { rapydRouter, rapydWebhookHandler } from './routes/rapyd.js';
 import { adminRouter } from './routes/admin.js';
 import { cardsRouter } from './routes/cards.js';
 import { agentOfficeRouter } from './routes/agent-office.js';
+import { emailMfaRouter } from './routes/email-mfa.js';
+import { emailMfaStatus, isEmailMfaEndpoint } from './lib/email-mfa.js';
 
 const app = express();
 
@@ -75,7 +77,12 @@ app.options('*', cors(corsOptions));
 // Rapyd webhook needs raw body for signature verification; register before json parser
 app.post('/api/rapyd/webhook', express.raw({ type: 'application/json' }), rapydWebhookHandler);
 app.use(express.json({ verify(req, _res, buf) { if (req.path.toLowerCase().replace(/\/+$/, '') === '/api/moonpay/webhook') req.rawBody = Buffer.from(buf); } }));
-app.use(createRequireApiUser(supabase.auth));
+app.use(createRequireApiUser(supabase.auth, async (req,token,user) => {
+  if (isEmailMfaEndpoint(req.method, req.path)) return true;
+  const status = await emailMfaStatus(supabase,token,user);
+  return !status.required || status.verified;
+}));
+app.use('/api/auth/email-mfa', emailMfaRouter);
 
 app.use('/api/wallets', walletsRouter);
 app.use('/api/transfer', transferRouter);
@@ -103,3 +110,4 @@ app.use((err, req, res, next) => {
 });
 
 export default app;
+

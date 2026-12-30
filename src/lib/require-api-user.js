@@ -19,7 +19,7 @@ export function publicApiRequest(method, rawPath) {
   return false;
 }
 
-export function createRequireApiUser(auth) {
+export function createRequireApiUser(auth, verifyMfa) {
   return async function requireApiUser(req, res, next) {
     if (!/^\/api(?:\/|$)/i.test(req.path) || publicApiRequest(req.method, req.path)) return next();
     res.set('Cache-Control', 'private, no-store');
@@ -34,9 +34,14 @@ export function createRequireApiUser(auth) {
       // Legacy handlers consume X-User-Id. Only a verified identity may reach them.
       req.headers['x-user-id'] = user.id;
       req.authUser = user;
+      req.authToken = token;
+      if (verifyMfa && !(await verifyMfa(req, token, user))) {
+        return res.status(403).json({ error: 'Email verification required', code: 'EMAIL_MFA_REQUIRED' });
+      }
       next();
     } catch {
       res.status(503).json({ error: 'Unable to verify session' });
     }
   };
 }
+
